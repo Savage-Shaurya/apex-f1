@@ -35,6 +35,7 @@ test("cron caller authenticates one request, refuses redirects and validates its
     continuation: false,
     durationMs: 12,
     lastSuccessAt: null,
+    relayUrls: [],
   });
 });
 

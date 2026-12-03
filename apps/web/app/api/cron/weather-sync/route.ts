@@ -37,6 +37,8 @@ import {
   type CronCalendar,
 } from "@/lib/cron-outcome";
 import type { JobContext } from '../../../../../workers/src/lib/job-control';
+import { CronRelayRequestError, readCronRelay, relayReportFields, relayRequestRejected } from '@/lib/cron-relay';
+import type { JolpicaRelay } from '@apex/api-client/jolpica';
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -46,6 +48,8 @@ export async function GET(req: Request) {
   // Idempotent cache refresh: runs unleased when no database is configured.
   return runLeasedCron(req, 'weather-sync', (job) => synchronize(req, job), { lease: 'optional' });
 }
+/** The job runner's second call, carrying the Jolpica calendar it relayed (lib/cron-relay.ts). */
+export const POST = GET;
 async function synchronize(req: Request, job: JobContext) {
   const start = Date.now();
 
@@ -54,6 +58,13 @@ async function synchronize(req: Request, job: JobContext) {
       { ok: false, error: "unauthorized" },
       { status: 401 },
     );
+  }
+
+  let relay: JolpicaRelay;
+  try { relay = await readCronRelay(req); }
+  catch (error) {
+    if (error instanceof CronRelayRequestError) return relayRequestRejected(start, "weather-sync", error);
+    throw error;
   }
 
   let upcoming: Array<{
@@ -69,7 +80,7 @@ async function synchronize(req: Request, job: JobContext) {
   let calendar: CronCalendar;
   try {
     calendar = await retry(
-      () => readCronCalendar({ revalidate: 3600, signal: job.signal, deadlineMs: 15_000 }),
+      () => readCronCalendar({ revalidate: 3600, signal: job.signal, deadlineMs: 15_000, relay }),
       { attempts: 2, deadlineMs: Math.min(30_000, job.remainingMs() - 5_000) },
     );
     const races = calendar.races;
@@ -100,6 +111,7 @@ async function synchronize(req: Request, job: JobContext) {
         route: "weather-sync",
         provider,
         error: `schedule fetch failed: ${safeErrorMessage(err)}; no validated calendar copy is available. The next run retries.`,
+        extra: relayReportFields(relay),
       });
     const r = buildReport(start, {
       ok: false,
@@ -180,6 +192,7 @@ async function synchronize(req: Request, job: JobContext) {
       provider: forecastProvider,
       error: "Forecast provider unavailable for every upcoming race; the last good forecasts stay cached. The next run retries.",
       results,
+      extra: relayReportFields(relay),
     });
   // Some forecasts refreshed, the rest failed only because the provider was unavailable: degraded success.
   const partialOutage = Boolean(forecastProvider);
@@ -193,6 +206,7 @@ async function synchronize(req: Request, job: JobContext) {
         : {}),
     }),
     ...(staleCalendar || partialOutage ? { degraded: true } : {}),
+    ...relayReportFields(relay),
   };
   logReport(final);
   return NextResponse.json(final, { status: final.ok ? 200 : 500 });

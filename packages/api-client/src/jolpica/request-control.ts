@@ -20,6 +20,10 @@ import { isRedisUnavailable, resetRedisBreakers } from "../redis-guard";
 
 /** How long an expired, validated copy may still be served while Jolpica is failing. */
 export const JOLPICA_STALE_IF_ERROR_MS = 6 * 3_600_000;
+/** In-flight reads one process tracks for coalescing (bounded: see readThrough). */
+export const JOLPICA_MAX_PENDING_READS = 256;
+/** Gap between two physical Jolpica starts from one process (Jolpica allows 4 a second). */
+export const JOLPICA_START_GAP_MS = 260;
 /** How long one failed read is remembered before the same key may try again. */
 export const JOLPICA_FAILURE_COOLDOWN_MS = 30_000;
 /**
@@ -72,6 +76,17 @@ export interface JolpicaReadOptions extends ProviderRequestOptions {
   rateScope?: string;
   /** Opt-in older fallback while Jolpica is unavailable (see JolpicaStaleFallback). */
   staleFallback?: JolpicaStaleFallback;
+  /** Internal: never join another caller's in-flight read (after one could not settle). */
+  ownRead?: boolean;
+}
+
+/**
+ * Cloudflare Workers: a promise owned by a request that has ended can never
+ * settle, and awaiting it from another request fails with this error. It is
+ * a property of the shared in-flight read, never of Jolpica.
+ */
+export function isCrossRequestFailure(error: unknown): boolean {
+  return error instanceof Error && /created by a request that has since ended|on behalf of a different request|different request context than the one it was created in/i.test(error.message);
 }
 
 /**
@@ -89,7 +104,16 @@ export interface JolpicaStaleFallback {
 
 /** Validated process cache plus mandatory account-wide admission when configured. */
 export class JolpicaRequestControl {
-  private lane: Promise<void> = Promise.resolve();
+  /**
+   * The earliest start the next read may reserve. Pacing is a reservation of
+   * a time slot, never a promise another read waits on: on Cloudflare Workers
+   * a request that ends takes its pending promises with it, and a lane
+   * promise held by it would stall or fail every later read in the isolate
+   * ("This promise was created by a request that has since ended", live
+   * 2026-12-02). Each read waits on its own timer only.
+   */
+  private nextSlot = -Infinity;
+  /** When this process last started a physical read (the gap is also kept from it). */
   private lastStart = -Infinity;
   private starts: number[] = [];
   private pending = new Map<string, Promise<unknown>>();
@@ -162,6 +186,7 @@ export class JolpicaRequestControl {
     this.sharedAdmissionWarned = false;
     resetRedisBreakers();
     this.starts = [];
+    this.nextSlot = -Infinity;
     this.lastStart = -Infinity;
   }
 
@@ -186,15 +211,13 @@ export class JolpicaRequestControl {
     expires: number,
     scope: string,
   ): Promise<T> {
-    const previous = this.lane;
-    let releaseLane!: () => void;
-    this.lane = new Promise<void>((resolve) => {
-      releaseLane = resolve;
-    });
     let sharedOwner: string | undefined;
     let rateLimited: ProviderError | undefined;
+    // Reserve this read's start slot synchronously (260 ms after the previous reservation).
+    const slot = Math.max(this.now(), this.nextSlot);
+    this.nextSlot = slot + JOLPICA_START_GAP_MS;
+    let slotUsed = false;
     try {
-      await previous;
       if (signal.aborted || this.now() >= expires)
         throw new ProviderError("jolpica", "timeout");
       const paused = this.cooldownUntil(scope);
@@ -203,10 +226,16 @@ export class JolpicaRequestControl {
       this.starts = this.starts.filter((time) => time > this.now() - 3_600_000);
       if (this.starts.length >= (this.config.maxStartsPerHour ?? 500))
         throw new ProviderError("jolpica", "rate-limit");
-      const delay = Math.max(0, this.lastStart + 260 - this.now());
-      if (this.now() + delay >= expires)
-        throw new ProviderError("jolpica", "timeout");
-      if (delay) await this.sleep(delay);
+      // Wait for this read's own slot and at least the gap after the last actual start.
+      for (;;) {
+        const wait = Math.max(slot, this.lastStart + JOLPICA_START_GAP_MS) - this.now();
+        if (wait <= 0) break;
+        if (this.now() + wait >= expires)
+          throw new ProviderError("jolpica", "timeout");
+        await this.sleep(wait);
+        if (signal.aborted || this.now() >= expires)
+          throw new ProviderError("jolpica", "timeout");
+      }
       if (signal.aborted || this.now() >= expires)
         throw new ProviderError("jolpica", "timeout");
       // Redis is optional (redis-guard.ts): `next build` never uses the shared
@@ -255,11 +284,12 @@ export class JolpicaRequestControl {
       }
       if (signal.aborted || this.now() >= expires)
         throw new ProviderError("jolpica", "timeout");
+      slotUsed = true;
       this.lastStart = this.now();
+      this.nextSlot = Math.max(this.nextSlot, this.lastStart + JOLPICA_START_GAP_MS);
       this.starts.push(this.lastStart);
       // Only the start gap paces requests. The next queued read may start
       // 260 ms later while this transport is still running.
-      releaseLane();
       const started = this.now();
       try {
         const result = await operation();
@@ -272,7 +302,8 @@ export class JolpicaRequestControl {
         throw error;
       }
     } finally {
-      releaseLane();
+      // A read that gave up before starting returns its slot when it holds the latest one.
+      if (!slotUsed && this.nextSlot === slot + JOLPICA_START_GAP_MS) this.nextSlot = slot;
       if (rateLimited) {
         const pause = jolpicaRateLimitPauseMs(rateLimited);
         this.cooldowns.set(scope, Math.max(this.cooldownUntil(scope), this.now() + pause));
@@ -304,11 +335,34 @@ export class JolpicaRequestControl {
     console.warn(JSON.stringify({ event: "provider.jolpica.admission-local", kind }));
   }
 
+  /**
+   * A validated document that did not come through this process's transport
+   * (a relayed copy for a cron job, relay.ts): it becomes this process's copy
+   * and the shared last-good copy, stamped with when it was observed. The
+   * shared write is awaited (bounded by the store's own deadline) and its
+   * outcome returned; a failure never fails the read.
+   */
+  async adopt(key: string, value: unknown, ttlSeconds: number, storedAt: number): Promise<boolean> {
+    const observedAt = Math.min(storedAt, this.now());
+    // A copy this process validated since is newer (e.g. after a stewards' correction): it wins,
+    // locally and in the shared store; an older relayed copy never replaces it.
+    const local = this.cache.get(key);
+    const newest = local && local.storedAt > observedAt
+      ? { value: structuredClone(local.value), storedAt: local.storedAt }
+      : { value, storedAt: observedAt };
+    if (newest.value === value) this.remember(key, value, ttlSeconds, ++this.requestSequence, observedAt);
+    const store = this.config.lastGood;
+    if (!store || this.building()) return false;
+    try { await store.write(key, newest, { force: true }); return true; }
+    catch { return false; }
+  }
+
   private remember(
     key: string,
     value: unknown,
     ttlSeconds: number,
     requestId: number,
+    observedAt?: number,
   ): void {
     if (!Number.isFinite(ttlSeconds) || ttlSeconds <= 0) return;
     const bytes = JSON.stringify(value).length * 2;
@@ -332,10 +386,11 @@ export class JolpicaRequestControl {
       this.cacheBytes -= this.cache.get(oldest)!.bytes;
       this.cache.delete(oldest);
     }
-    const expires = now + Math.min(ttlSeconds, 86_400) * 1000;
+    const storedAt = observedAt ?? now;
+    const expires = storedAt + Math.min(ttlSeconds, 86_400) * 1000;
     this.cache.set(key, {
       value: structuredClone(value),
-      storedAt: now,
+      storedAt,
       requestId,
       expires,
       staleUntil: expires + (this.config.staleIfErrorMs ?? JOLPICA_STALE_IF_ERROR_MS),
@@ -422,8 +477,9 @@ export class JolpicaRequestControl {
       }
     }
     const requestId = ++this.requestSequence;
-    const pendingKey = unshared ? `${key}\0fresh:${requestId}` : key;
+    const pendingKey = unshared ? `${key}\0fresh:${requestId}` : opts.ownRead ? `${key}\0own:${requestId}` : key;
     let work = this.pending.get(pendingKey) as Promise<T> | undefined;
+    const joined = work !== undefined;
     if (!work) {
       // During `next build` a read may also wait in the queue (F-01); its
       // transport timeout is enforced by the caller from the transport start.
@@ -471,6 +527,12 @@ export class JolpicaRequestControl {
         { timeoutMs: duration, signal: unshared ? opts.signal : undefined },
       );
       this.pending.set(pendingKey, work);
+      // On Workers an in-flight read whose request ended never settles, so its entry is never
+      // removed; keep the map bounded (dropping an entry only loses coalescing for that key).
+      if (this.pending.size > JOLPICA_MAX_PENDING_READS) {
+        const oldest = this.pending.keys().next().value;
+        if (oldest !== undefined && oldest !== pendingKey) this.pending.delete(oldest);
+      }
       const current = work;
       const generation = this.generation;
       void current
@@ -496,6 +558,12 @@ export class JolpicaRequestControl {
       const value = await withProviderDeadline("jolpica", () => work!, opts);
       return structuredClone(value);
     } catch (error) {
+      // The in-flight read this caller joined belonged to a request that has ended
+      // (Workers): forget it and make one read of our own.
+      if (joined && !opts.ownRead && isCrossRequestFailure(error)) {
+        if (this.pending.get(pendingKey) === work) this.pending.delete(pendingKey);
+        return this.readThrough(key, ttlSeconds, { ...opts, ownRead: true }, operation);
+      }
       // Stale-if-error: a validated copy from the last few hours beats an
       // unavailable page when Jolpica is down or rate-limited. Strict fresh
       // observations (ingestion, revalidate:0) never accept an old copy.

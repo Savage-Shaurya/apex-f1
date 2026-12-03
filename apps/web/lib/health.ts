@@ -8,7 +8,9 @@ import { scopedRedisKey } from '../../../packages/api-client/src/redis-scope';
  * connection strings, tokens or upstream error text ever leave this module.
  *
  * - the database is required: down makes the service "down" (503); on a
- *   production deployment a missing database counts as down.
+ *   production deployment (Vercel VERCEL_ENV=production, Cloudflare APEX_ENV=production)
+ *   a missing database counts as down. On Cloudflare "configured" means the
+ *   Hyperdrive binding exists (cf-worker.ts sets DATABASE_URL to its marker).
  * - Redis is optional (2026-10-31): down (including a spent Upstash quota,
  *   which this process's breaker remembers) makes it "degraded" (200), and
  *   "not-configured" is reported honestly without degrading anything, because
@@ -55,7 +57,9 @@ async function probe(run: () => Promise<void>, timeoutMs: number): Promise<Check
 export async function runHealthChecks(deps: HealthDeps): Promise<{ httpStatus: number; body: HealthBody }> {
   const timeoutMs = deps.timeoutMs ?? 2_500;
   const env = deps.env;
-  const production = env.VERCEL_ENV === 'production';
+  // Vercel marks production with VERCEL_ENV; the Cloudflare Worker with APEX_ENV (wrangler.jsonc vars,
+  // the same flag packages/api-client/src/redis-scope.ts uses for the production Redis scope).
+  const production = env.VERCEL_ENV === 'production' || env.APEX_ENV === 'production';
   const dbConfigured = Boolean(env.DATABASE_URL);
   const redisConfigured = Boolean(env.UPSTASH_REDIS_REST_URL && env.UPSTASH_REDIS_REST_TOKEN);
   const [database, redis, ...providerResults] = await Promise.all([
@@ -110,26 +114,33 @@ export function providerProbeUrl(name: ProviderName, env: Readonly<Record<string
 // One Redis data command per instance per 5 minutes at most (uptime monitors check every
 // minute); an open breaker reports down without a call.
 const REDIS_PROBE_TTL_MS = 5 * 60_000;
-let redisProbe: { at: number; result: Promise<void> } | null = null;
+// Only SETTLED outcomes are shared: on Cloudflare Workers a request that awaits a probe another
+// request started hangs once that request ends ("promise ... created by a request that has since
+// ended", wrangler tail 2026-12-03). An unsettled probe stays private to the request that made it.
+type SettledProbe = { at: number; ok: boolean };
+const replay = (hit: SettledProbe) => (hit.ok ? Promise.resolve() : Promise.reject(new Error('unhealthy')));
+let redisProbe: SettledProbe | null = null;
 export function cachedRedisProbe(env: Readonly<Record<string, string | undefined>> = process.env, now = Date.now()): Promise<void> {
   if (redisBreakerOpen()) return Promise.reject(new Error('unhealthy'));
-  if (redisProbe && now - redisProbe.at < REDIS_PROBE_TTL_MS) return redisProbe.result;
+  if (redisProbe && now - redisProbe.at < REDIS_PROBE_TTL_MS) return replay(redisProbe);
   const result = pingRedis(env, AbortSignal.timeout(2_500));
-  result.catch(() => undefined);
-  redisProbe = { at: now, result };
+  result.then(() => { redisProbe = { at: now, ok: true }; }, () => { redisProbe = { at: now, ok: false }; });
   return result;
 }
 /** Test isolation: forget the cached Redis probe. */
 export function forgetRedisProbe(): void { redisProbe = null; }
+/** Test isolation: forget the settled provider probes. */
+export function forgetProviderProbes(): void { providerCache.clear(); }
 
 // Provider probes are shared per instance for 60 s so a burst of health checks
 // never turns into a burst of upstream requests.
 const PROVIDER_TTL_MS = 60_000;
-const providerCache = new Map<ProviderName, { at: number; result: Promise<void> }>();
+const providerCache = new Map<ProviderName, SettledProbe>();
 
 export function cachedProviderProbe(name: ProviderName, env: Readonly<Record<string, string | undefined>> = process.env): Promise<void> {
   const hit = providerCache.get(name);
-  if (hit && Date.now() - hit.at < PROVIDER_TTL_MS) return hit.result;
+  if (hit && Date.now() - hit.at < PROVIDER_TTL_MS) return replay(hit);
+  const at = Date.now();
   const result = (async () => {
     const response = await fetch(providerProbeUrl(name, env), {
       headers: { accept: 'application/json', 'user-agent': 'apex-f1-health/1.0' },
@@ -138,11 +149,11 @@ export function cachedProviderProbe(name: ProviderName, env: Readonly<Record<str
       signal: AbortSignal.timeout(2_500),
     });
     await response.body?.cancel().catch(() => undefined);
-    // 429 means the provider is up and answering; treat it as reachable.
-    if (!response.ok && response.status !== 429) throw new Error('unhealthy');
+    // 429 means the provider refuses THIS site (on Workers every Worker shares one client IP at
+    // Jolpica, 2026-12-03): pages cannot read it, so it is not "ok" for us.
+    if (!response.ok) throw new Error(response.status === 429 ? 'rate-limited' : 'unhealthy');
   })();
-  result.catch(() => undefined);
-  providerCache.set(name, { at: Date.now(), result });
+  result.then(() => { providerCache.set(name, { at, ok: true }); }, () => { providerCache.set(name, { at, ok: false }); });
   return result;
 }
 

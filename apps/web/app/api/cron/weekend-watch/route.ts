@@ -20,22 +20,41 @@ import { buildReport, logReport } from '@/lib/cron-auth';
 import { calendarReport, providerUnavailableResponse, readCronCalendar, unavailableProvider, type CronCalendar } from '@/lib/cron-outcome';
 import { weekendWatchTargets } from '@/lib/data-freshness';
 import { layeredFingerprintStore, pathsFor, redisFingerprintStore, runWeekendWatch, type WatchRace } from '@/lib/weekend-watch';
+import { CronRelayRequestError, readCronRelay, relayReportFields, relayRequestRejected } from '@/lib/cron-relay';
+import { relayedSeasonOperations, subrequestBudgetedSync } from '@/lib/season-cron';
+import { runMetered, subrequestMeterFor } from '@/lib/subrequest-budget';
+import type { JolpicaRelay } from '@apex/api-client/jolpica';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
 
 export async function GET(request: Request) {
+  // On Workers every fetch of this invocation is counted (Free plan: 50 subrequests, lib/subrequest-budget.ts).
+  const meter = subrequestMeterFor();
+  return meter ? runMetered(meter, () => watch(request)) : watch(request);
+}
+/** The job runner's follow-up call, carrying the Jolpica documents it relayed (lib/cron-relay.ts). */
+export const POST = GET;
+
+function watch(request: Request) {
   // Cache refresh works without a database; with one, the lease fences race ingestion.
   return runLeasedCron(request, 'weekend-watch', async (job) => {
     const start = Date.now();
     const now = Date.now();
+    // Jolpica documents the job runner relayed (Jolpica refuses most Worker reads: lib/cron-relay.ts).
+    let relay: JolpicaRelay;
+    try { relay = await readCronRelay(request); }
+    catch (error) {
+      if (error instanceof CronRelayRequestError) return relayRequestRejected(start, 'weekend-watch', error);
+      throw error;
+    }
     let calendar: CronCalendar;
     try {
-      calendar = await readCronCalendar({ revalidate: 900, signal: job.signal, timeoutMs: 8_000 });
+      calendar = await readCronCalendar({ revalidate: 900, signal: job.signal, timeoutMs: 8_000, relay });
     } catch (error) {
       const provider = unavailableProvider([error]);
-      if (provider) return providerUnavailableResponse(start, { route: 'weekend-watch', provider, error: 'calendar: Jolpica F1 is unavailable and no validated calendar copy exists; the next run retries.' });
+      if (provider) return providerUnavailableResponse(start, { route: 'weekend-watch', provider, error: 'calendar: Jolpica F1 is unavailable and no validated calendar copy exists; the next run retries.', extra: relayReportFields(relay) });
       const report = buildReport(start, { ok: false, route: 'weekend-watch', error: 'calendar: Jolpica F1 could not be read or was invalid; the next run retries.' });
       logReport(report);
       return Response.json(report, { status: 500, headers: { 'cache-control': 'no-store' } });
@@ -43,7 +62,7 @@ export async function GET(request: Request) {
     const races: WatchRace[] = calendar.races;
     const { degraded: staleCalendar, calendar: calendarSource } = calendarReport(calendar);
     if (!weekendWatchTargets(races, now).length) {
-      const report = { ...buildReport(start, { ok: true, route: 'weekend-watch', skipped: 'No qualifying, sprint or race classification is due; nothing to check.', results: { calendar: calendarSource } }), ...(staleCalendar ? { degraded: true } : {}) };
+      const report = { ...buildReport(start, { ok: true, route: 'weekend-watch', skipped: 'No qualifying, sprint or race classification is due; nothing to check.', results: { calendar: calendarSource } }), ...(staleCalendar ? { degraded: true } : {}), ...relayReportFields(relay) };
       logReport(report);
       return Response.json(report, { headers: { 'cache-control': 'no-store' } });
     }
@@ -59,7 +78,7 @@ export async function GET(request: Request) {
       hasTime: () => job.remainingMs() > 12_000,
       read: async (target) => {
         // Uncached and strict: a failure is an error, never "not published".
-        const options = jobReadOptions(job);
+        const options = { ...jobReadOptions(job), relay };
         if (target.kind === 'Q') return jolpica.getQualifyingFull(target.season, target.round, options);
         if (target.kind === 'S') return jolpica.getSprint(target.season, target.round, options);
         return (await jolpica.getRaceResults(target.season, target.round, options))?.results ?? [];
@@ -75,8 +94,12 @@ export async function GET(request: Request) {
       },
       ...(databaseLease ? {
         ingest: async () => {
-          const synced = await synchronizeActiveSeasons(job, { maximumRounds: 2 });
-          return synced.ok && (synced.counts.classification_results ?? 0) > 0;
+          // Bounded by the subrequest budget too: an ingestion cut short is retried by the next run.
+          const budgeted = subrequestBudgetedSync(job, relayedSeasonOperations(relay));
+          try {
+            const synced = await synchronizeActiveSeasons(budgeted.job, { maximumRounds: 2, operations: budgeted.operations });
+            return synced.ok && (synced.counts.classification_results ?? 0) > 0;
+          } finally { budgeted.dispose(); }
         },
       } : {}),
     });
@@ -87,11 +110,13 @@ export async function GET(request: Request) {
         route: 'weekend-watch', provider: 'jolpica',
         error: 'Due classifications could not be read while Jolpica F1 is unavailable; the next run retries.',
         results: { ...result, calendar: calendarSource },
+        extra: relayReportFields(relay),
       });
     const report = {
       ...buildReport(start, { ok, route: 'weekend-watch', results: { ...result, calendar: calendarSource } }),
       ...(staleCalendar ? { degraded: true } : {}),
       continuation: ok && result.deferred > 0,
+      ...relayReportFields(relay),
     };
     logReport(report);
     const headers: Record<string, string> = { 'cache-control': 'no-store' };

@@ -63,6 +63,10 @@ export interface CronReport {
   results?: Record<string, unknown>;
   skipped?: string;
   error?: string;
+  /** "not-configured": a deliberate configuration gap (cf-crons.ts logs it instead of failing the trigger). */
+  reason?: string;
+  retryable?: boolean;
+  missing?: string[];
 }
 
 export function buildReport(

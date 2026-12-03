@@ -14,7 +14,7 @@
  */
 
 import { NextResponse } from "next/server";
-import { newsCoverageDegraded } from "@/lib/news-coverage";
+import { newestItemAt, newsCoverageDegraded, newsIsStale } from "@/lib/news-coverage";
 import {
   getF1NewsFeed,
   RSS_NEWS_CACHE_TAG,
@@ -54,6 +54,7 @@ async function synchronize(req: Request, job: JobContext) {
   let total = 0;
   let error: string | undefined;
   let fetchMs = 0;
+  let newest: number | null = null;
   const sourceHealth: NewsSourceReport[] = [];
 
   try {
@@ -74,6 +75,7 @@ async function synchronize(req: Request, job: JobContext) {
     );
     fetchMs = ms;
     total = items.length;
+    newest = newestItemAt(items);
 
     for (const it of items) {
       const key = it.source ?? "unknown";
@@ -93,15 +95,17 @@ async function synchronize(req: Request, job: JobContext) {
       error: `Every news source is unavailable (${failed.length}); the last good articles stay cached. The next run retries.`,
       results: { total, sources: counts, sourceHealth, fetchMs },
     });
+  const newestItem = newest === null ? null : new Date(newest).toISOString();
   const report = buildReport(start, {
     ok: !error,
     route: "rss-sync",
-    results: { total, sources: counts, sourceHealth, fetchMs },
+    results: { total, sources: counts, sourceHealth, fetchMs, newestItemAt: newestItem },
     ...(error ? { error } : {}),
   });
   const responseReport = {
     ...report,
-    degraded: newsCoverageDegraded(sourceHealth),
+    // Coverage lost, or every article read is old (a cached copy can answer for a source).
+    degraded: newsCoverageDegraded(sourceHealth) || newsIsStale(newest, total),
   };
   logReport(responseReport);
   return NextResponse.json(responseReport, { status: error ? 500 : 200 });

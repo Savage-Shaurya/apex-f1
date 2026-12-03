@@ -15,6 +15,7 @@ import { activeSection, isSearchShortcut, navSections, overlayAfterRoute, type N
 import { SiteMenu, type MenuLead, type MenuNextRace } from './SiteMenu';
 import { SiteSearch } from './SiteSearch';
 import { syncNavOffset } from './nav-offset';
+import { calendarHandOverGate } from './hand-over-gate';
 
 export type { MenuLead, MenuNextRace };
 
@@ -85,11 +86,10 @@ export function useCalendarHandOver(startIso: string) {
     const start = preciseSessionTimestamp(startIso);
     if (start === null) return;
     const handOverAt = start + CALENDAR_FOCUS_WINDOW_MS + 30_000;
-    let done = false;
+    // One try per start time for the whole page session: a stale server calendar must not
+    // turn remounts into a refresh loop (hand-over-gate.ts).
     const check = () => {
-      if (done || Date.now() < handOverAt) return;
-      done = true;
-      router.refresh();
+      if (calendarHandOverGate.claim(startIso, Date.now(), handOverAt)) router.refresh();
     };
     const wait = handOverAt - Date.now();
     const timer = wait <= MAX_TIMER_MS ? window.setTimeout(check, Math.max(0, wait)) : undefined;

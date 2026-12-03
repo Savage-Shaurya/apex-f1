@@ -2,8 +2,8 @@ import { revalidateTag } from 'next/cache';
 import { VIDEO_CACHE_TAG } from '@apex/api-client/youtube';
 import { beginSourceObservation, getYoutubeVideoIdsForVerification, persistVideoDetailsSnapshot, type SourceObservation } from '@apex/db';
 import { syncRecentYouTubeUploads, youtubeSyncReaders } from '@/lib/youtube-sync';
-import { handleYouTubeSync } from '@/lib/youtube-cron';
-import { buildReport, isAuthorizedCronRequest, logReport } from '@/lib/cron-auth';
+import { handleYouTubeSync, youtubeSyncMissingConfiguration, youtubeSyncNotConfigured } from '@/lib/youtube-cron';
+import { isAuthorizedCronRequest } from '@/lib/cron-auth';
 import { runLeasedCron } from '@/lib/leased-cron';
 
 export const runtime = 'nodejs';
@@ -14,22 +14,11 @@ export async function GET(request: Request) {
   const configurationOnly = {
     refresh: () => {}, sync: async () => { throw new Error('No provider reads before complete job configuration.'); },
   };
-  if (!isAuthorizedCronRequest(request) || !process.env.YOUTUBE_API_KEY) return handleYouTubeSync(request, configurationOnly);
-  if (!process.env.DATABASE_URL) {
-    // Pages read YouTube through the tagged fetch cache, so refreshing the tag
-    // is the useful part of this job; without a database there is no snapshot
-    // to persist, which is a healthy cache-only run, not a failure.
-    const start = Date.now();
-    try { revalidateTag(VIDEO_CACHE_TAG, { expire: 0 }); }
-    catch {
-      const report = buildReport(start, { ok: false, route: 'youtube-sync', error: 'Video cache refresh failed.' });
-      logReport(report);
-      return Response.json(report, { status: 500 });
-    }
-    const report = buildReport(start, { ok: true, route: 'youtube-sync', skipped: 'DATABASE_URL unset: video cache refreshed; no snapshot persisted.' });
-    logReport(report);
-    return Response.json(report, { headers: { 'cache-control': 'no-store' } });
-  }
+  if (!isAuthorizedCronRequest(request)) return handleYouTubeSync(request, configurationOnly);
+  // Key and database are both required: the job stores what it reads and pages show the stored
+  // snapshot. Any gap is a "not-configured" report (503), never a green run (lib/youtube-cron.ts).
+  const missing = youtubeSyncMissingConfiguration();
+  if (missing.length) return youtubeSyncNotConfigured(Date.now(), missing);
   return runLeasedCron(request, 'youtube-sync', async (job) => {
     let observation: SourceObservation | undefined;
     return handleYouTubeSync(request, {

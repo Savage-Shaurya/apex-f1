@@ -106,7 +106,8 @@ test('Malformed metadata and traversal fail before corrupting the caller', async
 test('Jolpica process controller coalesces reads, isolates mutable callers and bounds real starts', async () => {
   let now = 0;
   const starts: number[] = [];
-  const control = new JolpicaRequestControl({ now: () => now, sleep: async ms => { now += ms; }, maxStartsPerHour: 5 });
+  // Virtual time: each read sleeps on its own timer until its own wake time (reads never wait on each other).
+  const control = new JolpicaRequestControl({ now: () => now, sleep: ms => { const wake = now + ms; return new Promise<void>(resolve => setTimeout(() => { now = Math.max(now, wake); resolve(); }, 0)); }, maxStartsPerHour: 5 });
   const operation = async () => { starts.push(now); await new Promise(resolve => setTimeout(resolve, 1)); return { rows: ['fixture'] }; };
   const [a, b] = await Promise.all([control.readThrough('shared', 60, {}, operation), control.readThrough('shared', 60, {}, operation)]);
   assert.equal(starts.length, 1);

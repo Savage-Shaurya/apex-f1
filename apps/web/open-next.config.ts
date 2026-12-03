@@ -17,6 +17,7 @@
 import { defineCloudflareConfig, getCloudflareContext } from '@opennextjs/cloudflare';
 import staticAssetsCache from '@opennextjs/cloudflare/overrides/incremental-cache/static-assets-incremental-cache';
 import doQueue from '@opennextjs/cloudflare/overrides/queue/do-queue';
+import { createShardReader } from './cf-shard-reader';
 
 type Store = typeof staticAssetsCache;
 type CacheType = Parameters<Store['get']>[1];
@@ -39,25 +40,18 @@ function urlKey(key: string, cacheType?: CacheType): string | null {
   return `http://apex-cache.local${segments.map(encodeURIComponent).join('/')}`;
 }
 
-let opened: Promise<Cache> | undefined;
-const regional = () => (opened ??= caches.open('apex-incremental'));
+// Per call, never a module-level promise: Workers cannot share pending I/O between requests.
+const regional = () => caches.open('apex-incremental');
 
-// Build-time fetch entries, packed into 16 shards by scripts/cf-fetch-shards.mjs (one subrequest each).
-const shards = new Map<string, Promise<Record<string, unknown>>>();
-function shardFor(key: string): Promise<Record<string, unknown>> {
-  const name = key[0]?.toLowerCase() ?? '_';
-  let shard = shards.get(name);
-  if (!shard) {
-    const buildId = process.env.OPEN_NEXT_BUILD_ID ?? 'build';
-    const assets = getCloudflareContext().env.ASSETS as { fetch(url: string): Promise<Response> };
-    shard = assets
-      .fetch(`http://assets.local/cdn-cgi/_apex_fetch/${encodeURIComponent(buildId)}/${encodeURIComponent(name)}.json`)
-      .then((r) => (r.ok ? (r.json() as Promise<Record<string, unknown>>) : {}))
-      .catch(() => ({}));
-    shards.set(name, shard);
-  }
-  return shard;
-}
+// Build-time fetch entries, packed into 16 shards by scripts/cf-fetch-shards.mjs (one subrequest
+// each). cf-shard-reader.ts keeps in-flight reads inside their own request (cross-request hang).
+const readShard = createShardReader(async (name) => {
+  const buildId = process.env.OPEN_NEXT_BUILD_ID ?? 'build';
+  const assets = getCloudflareContext().env.ASSETS as { fetch(url: string): Promise<Response> };
+  const r = await assets.fetch(`http://assets.local/cdn-cgi/_apex_fetch/${encodeURIComponent(buildId)}/${encodeURIComponent(name)}.json`);
+  return r.ok ? ((await r.json()) as Record<string, unknown>) : null;
+});
+const shardFor = (key: string) => readShard(getCloudflareContext().ctx as object, key);
 
 const edgeCache = {
   // Same name as the static-assets cache so the deploy step copies the build cache into the assets.

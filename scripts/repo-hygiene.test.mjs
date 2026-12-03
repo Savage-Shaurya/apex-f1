@@ -36,7 +36,7 @@ test('internal design references, strategy, founder and audit material are not i
   const present = PRIVATE_PATHS.filter((relative) => existsSync(path.join(root, relative)));
   assert.deepEqual(present, []);
   // Only product folders and known root files remain at the top level.
-  const allowedRoot = new Set(['.git', '.github', '.gitignore', '.npmrc', '.nvmrc', '.vercel', '.vercelignore', 'CLAUDE.md', 'DEPLOY.md', 'LICENSE', 'README.md',
+  const allowedRoot = new Set(['.git', '.github', '.gitignore', '.npmrc', '.nvmrc', '.vercel', '.vercelignore', 'CLAUDE.md', 'CLOUDFLARE.md', 'DEPLOY.md', 'LICENSE', 'README.md',
     'apps', 'docs', 'node_modules', 'package.json', 'packages', 'patches', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'scripts',
     'tsconfig.base.json', 'turbo.json', 'RELEASE-MANIFEST.json', '.turbo', '.cache', '.DS_Store',
     // Git-ignored output of `pnpm audit:checked`, which CI runs before the tests; the
@@ -78,7 +78,9 @@ function variablesReadBySource() {
 }
 /** Set by the platform, Node or the test runner, never by an operator. */
 const PLATFORM = new Set(['NODE_ENV', 'NODE_OPTIONS', 'NEXT_PHASE', 'NEXT_RUNTIME', 'VERCEL', 'VERCEL_ENV', 'VERCEL_URL', 'VERCEL_REGION',
-  'VERCEL_GIT_COMMIT_SHA', 'VERCEL_PROJECT_PRODUCTION_URL', 'GITHUB_TOKEN', 'GITHUB_OUTPUT', 'GITHUB_STEP_SUMMARY', 'GITHUB_REPOSITORY', 'GITHUB_WORKFLOW_REF', 'RUNNER_TEMP', 'CI', 'HOME', 'PATH']);
+  'VERCEL_GIT_COMMIT_SHA', 'VERCEL_PROJECT_PRODUCTION_URL', 'GITHUB_TOKEN', 'GITHUB_OUTPUT', 'GITHUB_STEP_SUMMARY', 'GITHUB_REPOSITORY', 'GITHUB_WORKFLOW_REF', 'RUNNER_TEMP', 'CI', 'HOME', 'PATH',
+  // Cloudflare Workers: the static-assets binding and the build id OpenNext stamps at build time.
+  'ASSETS', 'OPEN_NEXT_BUILD_ID']);
 
 test('apps/web/.env.example names every variable the source reads, with an explanation and no values', () => {
   const example = read('apps/web/.env.example');

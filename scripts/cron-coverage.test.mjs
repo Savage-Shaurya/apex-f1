@@ -121,14 +121,17 @@ test('review F-05: every staleness limit covers its schedule gap + 24 h', async 
   }
 });
 
-test('review F-07: GITHUB_TOKEN only reaches scheduled-job.mjs, never another command in its step', async () => {
+// invoke-cron.mjs (dec03-cron-data) reads the same verified-success history as scheduled-job.mjs
+// (lastVerifiedSuccess); it starts no child process and sends the token only to api.github.com
+// (scripts/invoke-cron-relay.test.mjs checks the site and Jolpica never receive it).
+test('review F-07: GITHUB_TOKEN only reaches scheduled-job.mjs or invoke-cron.mjs, never another command in its step', async () => {
   for (const { name, text } of await workflows()) {
     for (const step of text.split(/\n\s*- (?=name:|uses:)/)) {
       if (!/^\s*GITHUB_TOKEN:/m.test(step)) continue;
-      assert.match(step, /node scripts\/ops\/scheduled-job\.mjs/, `${name}: a step with GITHUB_TOKEN must be a scheduled-job.mjs step`);
+      assert.match(step, /node scripts\/(?:ops\/scheduled-job|invoke-cron)\.mjs/, `${name}: a step with GITHUB_TOKEN must be a scheduled-job.mjs or invoke-cron.mjs step`);
       const commands = step.split('\n').filter((line) => !/^\s*#/.test(line) && /\b(?:node|pnpm|npx|bash|sh|curl)\b/.test(line) && !/^\s*(?:run|name|[A-Z_]+):\s*$/.test(line));
       for (const line of commands)
-        assert.ok(/scheduled-job\.mjs/.test(line) || /env -u GITHUB_TOKEN/.test(line), `${name}: "${line.trim()}" would inherit GITHUB_TOKEN`);
+        assert.ok(/scheduled-job\.mjs|^\s*run: node scripts\/invoke-cron\.mjs [a-z-]+(?: --until-complete=\d+)?$/.test(line) || /env -u GITHUB_TOKEN/.test(line), `${name}: "${line.trim()}" would inherit GITHUB_TOKEN`);
     }
   }
 });

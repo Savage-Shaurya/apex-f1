@@ -5,8 +5,9 @@ import type {
   JolpicaQualifyingEnvelope, JolpicaPitStopsEnvelope, JolpicaLapsEnvelope,
   JolpicaLapEntry, JolpicaRace,
 } from './types';
-import { ProviderError, failOr, isRecord, requestJson, untrackedFetch } from '../transport';
+import { ProviderError, failOr, isProviderUnavailable, isRecord, requestJson, untrackedFetch } from '../transport';
 import { jolpicaRequestControl, type JolpicaStaleFallback } from './request-control';
+import type { JolpicaRelay } from './relay';
 import { resolveProviderBase } from '../provider-base';
 import { APEX_USER_AGENT } from '../user-agent';
 import { BUILD_QUEUE_ALLOWANCE_MS, BUILD_READ_ATTEMPTS, buildRetryDelayMs, isBuildPhase, providerReadBudget } from '../build-phase';
@@ -36,6 +37,13 @@ export interface FetchOpts {
   offset?: number;
   /** Cron calendar reads only: accept an older validated copy while Jolpica is unavailable (request-control.ts). */
   staleFallback?: JolpicaStaleFallback;
+  /**
+   * Cron reads only: documents the scheduled-job runner fetched from Jolpica
+   * for this request (relay.ts). A relayed document answers its exact URL
+   * after the same validation as a network response; a URL this process
+   * could not read is recorded so the runner can relay it on the next call.
+   */
+  relay?: JolpicaRelay;
 }
 async function safe<T>(opts: FetchOpts, fallback: T, operation: () => Promise<T>): Promise<T> {
   try { return await operation(); }
@@ -75,29 +83,46 @@ async function get<T>(path: string, opts: FetchOpts, validate?: (env: JolpicaEnv
   const { transportMs: transport, totalMs } = providerReadBudget(budget(opts.timeoutMs, 8_000, 30_000), building);
   const expires = Date.now() + totalMs;
   const attempts = building ? BUILD_READ_ATTEMPTS : 2;
+  const key = url.toString();
+  const fetchAndValidate = async (signal?: AbortSignal, fetchImpl: typeof fetch = opts.fetchImpl ?? untrackedFetch()) => {
+    const raw = await requestJson<unknown>('jolpica', url, {
+      headers: { Accept: 'application/json', 'User-Agent': APEX_USER_AGENT },
+      // Next's Data Cache stores HTTP200 bodies before this schema/identity
+      // check. The raw transport bypasses Next's fetch instrumentation, so
+      // it is neither persisted nor able to force a dynamic render; the
+      // page's ISR window and readThrough's validated cache govern reuse.
+      cache: 'no-store',
+    } as RequestInit, { ...opts, fetchImpl, signal: signal ?? opts.signal, timeoutMs: Math.max(1, Math.min(transport, expires - Date.now())) });
+    if (!isRecord(raw) || !isRecord(raw.MRData)) throw new ProviderError('jolpica', 'invalid-response');
+    nonnegativeInteger(raw.MRData.total);
+    nonnegativeInteger(raw.MRData.offset);
+    const limit = nonnegativeInteger(raw.MRData.limit);
+    if (!limit || limit > 100) throw new ProviderError('jolpica', 'invalid-response');
+    const env = raw as unknown as JolpicaEnvelope<T>;
+    validate?.(env);
+    return env;
+  };
+  const relay = opts.relay;
+  const relayed = relay?.document(key);
+  if (relayed) {
+    // The runner's copy of this exact URL, validated exactly like a network answer
+    // (relay.ts). Valid: it becomes this process's copy and the shared last-good copy.
+    const body = relayed.body;
+    const env = await fetchAndValidate(opts.signal, (async () => new Response(body, { status: 200, headers: { 'content-type': 'application/json' } })) as typeof fetch);
+    const shared = opts.fetchImpl ? false : await jolpicaRequestControl.adopt(key, env, opts.revalidate ?? 300, relayed.fetchedAt);
+    relay!.markUsed(key, shared);
+    return env;
+  }
+  // A cron read answered by an old copy (or refused) asks the runner to relay this URL.
+  const freshnessMs = Math.max(0, opts.revalidate ?? 300) * 1000;
+  const staleFallback = relay && opts.staleFallback
+    ? { ...opts.staleFallback, onServed: (storedAt: number) => { if (Date.now() - storedAt > freshnessMs) relay.want(key); opts.staleFallback!.onServed?.(storedAt); } }
+    : opts.staleFallback;
   for (let attempt = 0; ; attempt++) {
     try {
-      const fetchAndValidate = async (signal?: AbortSignal) => {
-        const raw = await requestJson<unknown>('jolpica', url, {
-          headers: { Accept: 'application/json', 'User-Agent': APEX_USER_AGENT },
-          // Next's Data Cache stores HTTP200 bodies before this schema/identity
-          // check. The raw transport bypasses Next's fetch instrumentation, so
-          // it is neither persisted nor able to force a dynamic render; the
-          // page's ISR window and readThrough's validated cache govern reuse.
-          cache: 'no-store',
-        } as RequestInit, { ...opts, fetchImpl: opts.fetchImpl ?? untrackedFetch(), signal: signal ?? opts.signal, timeoutMs: Math.max(1, Math.min(transport, expires - Date.now())) });
-        if (!isRecord(raw) || !isRecord(raw.MRData)) throw new ProviderError('jolpica', 'invalid-response');
-        nonnegativeInteger(raw.MRData.total);
-        nonnegativeInteger(raw.MRData.offset);
-        const limit = nonnegativeInteger(raw.MRData.limit);
-        if (!limit || limit > 100) throw new ProviderError('jolpica', 'invalid-response');
-        const env = raw as unknown as JolpicaEnvelope<T>;
-        validate?.(env);
-        return env;
-      };
       // Injected transports are isolated test/tool callers, never shared with production cache.
       return opts.fetchImpl ? await fetchAndValidate() : await jolpicaRequestControl.readThrough(
-        url.toString(), opts.revalidate ?? 300, { ...opts, retryAttempt: attempt > 0, timeoutMs: Math.max(1, expires - Date.now()) }, fetchAndValidate,
+        key, opts.revalidate ?? 300, { ...opts, staleFallback, retryAttempt: attempt > 0, timeoutMs: Math.max(1, expires - Date.now()) }, (signal) => fetchAndValidate(signal),
       );
     } catch (error) {
       // At runtime: one retry, only for a dropped connection or a gateway
@@ -111,7 +136,10 @@ async function get<T>(path: string, opts: FetchOpts, validate?: (env: JolpicaEnv
       const wait = building
         ? Math.max(buildRetryDelayMs(attempt + 1), error instanceof ProviderError ? error.retryAfterMs ?? 0 : 0)
         : 250 * 2 ** attempt;
-      if (!retryable || attempt + 1 >= attempts || Date.now() + wait + (building ? 1_000 : 0) >= expires || opts.signal?.aborted) throw error;
+      if (!retryable || attempt + 1 >= attempts || Date.now() + wait + (building ? 1_000 : 0) >= expires || opts.signal?.aborted) {
+        if (relay && isProviderUnavailable(error)) relay.want(key);
+        throw error;
+      }
       await new Promise(resolve => setTimeout(resolve, wait));
     }
   }

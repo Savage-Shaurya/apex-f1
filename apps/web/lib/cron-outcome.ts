@@ -31,16 +31,25 @@ export const CRON_CALENDAR_MAX_AGE_MS = 7 * 86_400_000;
 
 export interface CronCalendar {
   races: UiRace[];
-  /** 'provider' = read now (or the normal short cache); 'last-good' = an older validated copy during an outage. */
-  source: 'provider' | 'last-good';
+  /**
+   * 'provider' = read now, from the normal short cache, or relayed by the job runner;
+   * 'recent-copy' = Jolpica refused this read, and a validated copy younger than the
+   *   caller's own freshness window (`revalidate`) answered: as fresh as a cache hit;
+   * 'last-good' = an older validated copy during an outage (degraded).
+   */
+  source: 'provider' | 'recent-copy' | 'last-good';
   storedAt: string | null;
 }
 
 /**
  * The current-season calendar for a cron job. It barely changes, so while
  * Jolpica is unavailable the last validated copy (this process, else the
- * shared Upstash copy) up to 7 days old is used and reported as such. Throws
- * when there is none; the caller classifies the error.
+ * shared Upstash copy) up to 7 days old is used and reported as such. A copy
+ * validated inside the caller's freshness window is not a degraded run: on
+ * Cloudflare Workers Jolpica refuses most reads (shared client address, see
+ * relay.ts) while another instance validated the calendar seconds earlier
+ * (live, 2026-12-02: a 35 s old copy made every weather run "degraded").
+ * Throws when there is no copy; the caller classifies the error.
  */
 export async function readCronCalendar(opts: FetchOpts): Promise<CronCalendar> {
   let servedAt: number | null = null;
@@ -51,16 +60,16 @@ export async function readCronCalendar(opts: FetchOpts): Promise<CronCalendar> {
   })).map(mapRace);
   if (!races.length) throw new Error('schedule returned no races');
   const storedAt = servedAt as number | null;
-  return storedAt === null
-    ? { races, source: 'provider', storedAt: null }
-    : { races, source: 'last-good', storedAt: new Date(storedAt).toISOString() };
+  if (storedAt === null) return { races, source: 'provider', storedAt: null };
+  const freshnessMs = Math.max(0, opts.revalidate ?? 300) * 1000;
+  return { races, source: Date.now() - storedAt <= freshnessMs ? 'recent-copy' : 'last-good', storedAt: new Date(storedAt).toISOString() };
 }
 
-/** Report fields for a run that used an older calendar copy. */
+/** Report fields for the calendar a run used; only a copy older than the freshness window is degraded. */
 export function calendarReport(calendar: CronCalendar): { degraded?: true; calendar: { source: CronCalendar['source']; storedAt?: string } } {
-  return calendar.source === 'last-good'
-    ? { degraded: true, calendar: { source: 'last-good', storedAt: calendar.storedAt! } }
-    : { calendar: { source: 'provider' } };
+  if (calendar.source === 'last-good') return { degraded: true, calendar: { source: 'last-good', storedAt: calendar.storedAt! } };
+  if (calendar.source === 'recent-copy') return { calendar: { source: 'recent-copy', storedAt: calendar.storedAt! } };
+  return { calendar: { source: 'provider' } };
 }
 
 /** The provider to name when every failure is an outage; null when any failure is ours. */

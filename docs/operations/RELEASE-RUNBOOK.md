@@ -28,19 +28,22 @@ For an empty new database, follow [the four-entry Drizzle journal and fresh role
 
 Verify a backup before cutover. Quiesce conflicting ingestion/scoring writers, check migration preconditions and deploy matching code after catalog checks. Automatic destructive rollback that loses source identities, prediction receipts or newsletter history is not acceptable recovery.
 
-## Five scheduled jobs
+## Scheduled jobs
 
-| Job | Owner | Declared cadence (UTC) |
+| Job (route) | Where it is declared | Written cadence (UTC) |
 |---|---|---|
-| Racing calendar/results | Hosting cron | 03:00 daily |
-| Videos | Hosting cron | 04:00 daily |
-| Newsletter edition | Hosting cron | 06:00 Friday |
-| News cache | Repository workflow | Every 30 minutes (:02 and :32) |
-| Weather | Repository workflow | Hourly at minute 17 |
+| Season calendar/results (`jolpica-nightly`) | Cloudflare Cron Trigger | 03:00 daily |
+| Season catch-up (`jolpica-nightly --until-complete=8`) | `refresh-season.yml` | 03:35, 04:35, 05:35 |
+| Videos (`youtube-sync`) | Cloudflare Cron Trigger; `refresh-videos.yml` | 04:00 daily; every 3 hours at :41 |
+| Newsletter edition (`newsletter-blast`) | Cloudflare Cron Trigger `0 6 * * 5` | Meant as Friday 06:00, but Cloudflare counts 1 = Sunday, so it fires **Thursday** 06:00 (DEPLOY.md, "Hosting") |
+| News cache (`rss-sync`) | `refresh-news.yml` | Hourly at :02 |
+| Weather (`weather-sync`) | `refresh-weather.yml` | Every 3 hours at :17 |
+| Race-weekend results (`weekend-watch`) | `refresh-weekend.yml` | Every 15 minutes Friday to Sunday, and Monday 00:04-06:49 |
+| Database backup | `db-backup.yml` | 03:30 daily |
 
-Hosting schedules are in `apps/web/vercel.json`. Repository workflows require private `CRON_SECRET` and the correct `APEX_SITE_URL` HTTPS origin, which must equal the deployment's `NEXT_PUBLIC_SITE_URL` (the only source of the canonical origin in the app; a production build or start without a real HTTPS value fails). Every route authenticates the bearer secret; caller cron headers grant no access. Native leases fence competing owners, but a timed-out call may already have committed. Do not automatically replay newsletters or infer nonexecution from a lost response.
+Hosting schedules are Cron Triggers in `apps/web/wrangler.jsonc`; `apps/web/cf-worker.ts` maps each one to its route and calls it inside the Worker. `apps/web/vercel.json` is left from the Vercel era and no longer runs anything, but `scripts/ops/verify-scheduler.mjs` still reads it, so that check does not cover the live triggers yet. GitHub runs scheduled workflows on a best-effort basis: in November 2026 these ran a few times a day instead of hourly or every 15 minutes, often hours late (DEPLOY.md, "GitHub Actions"). Repository workflows require private `CRON_SECRET` and the correct `APEX_SITE_URL` HTTPS origin, which must equal the deployment's `NEXT_PUBLIC_SITE_URL` (the only source of the canonical origin in the app). Every route authenticates the bearer secret; caller cron headers grant no access. Native leases fence competing owners, but a timed-out call may already have committed. Do not automatically replay newsletters or infer nonexecution from a lost response.
 
-`node scripts/ops/verify-scheduler.mjs` verifies exact reviewed repository workflow bytes, hosting paths/cadences and heuristic route authentication wiring. Every changed workflow step/schedule/permission requires review and a new recorded hash. `scripts/invoke-cron.mjs` issues one explicitly selected, bounded news/weather request, rejects redirects/malformed reports and never retries. Real email tests require the target delivery plan. Verify hosted run history, reports, alerts, leases and quotas separately; prepared schedules are not proof remote jobs ran.
+`node scripts/ops/verify-scheduler.mjs` verifies exact reviewed repository workflow bytes, hosting paths/cadences and heuristic route authentication wiring. Every changed workflow step/schedule/permission requires review and a new recorded hash. `scripts/invoke-cron.mjs` calls one selected cron route, rejects redirects and malformed reports, and retries only a provider-unavailable report or our own site being unreachable (30 s, then 90 s; DEPLOY.md, "Cron outcomes"). Real email tests require the target delivery plan. Verify hosted run history, reports, alerts, leases and quotas separately; prepared schedules are not proof remote jobs ran.
 
 ## Disposable restoration rehearsal
 

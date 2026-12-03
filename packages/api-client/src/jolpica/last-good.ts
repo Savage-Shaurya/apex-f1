@@ -21,7 +21,8 @@ import { jolpicaRedisConfig, jolpicaRedisPrefix, type JolpicaRedisConfig } from 
 export interface JolpicaLastGoodEntry { storedAt: number; value: unknown }
 export interface JolpicaLastGoodStore {
   read(key: string): Promise<JolpicaLastGoodEntry | null>;
-  write(key: string, entry: JolpicaLastGoodEntry): Promise<void>;
+  /** `force` skips the per-instance write interval (a cron's fresh relayed observation). */
+  write(key: string, entry: JolpicaLastGoodEntry, options?: { force?: boolean }): Promise<void>;
 }
 
 export const JOLPICA_LAST_GOOD_MAX_BYTES = 900_000;
@@ -67,16 +68,23 @@ export function createRedisJolpicaLastGoodStore(
         return validEntry(entry) && entry.key === key ? { storedAt: entry.storedAt, value: entry.value } : null;
       } catch { return null; }
     },
-    async write(key, entry) {
+    async write(key, entry, writeOptions = {}) {
       const previous = lastWrite.get(key);
       const interval = jolpicaKeyIsImmutable(key, entry.storedAt) ? JOLPICA_LAST_GOOD_IMMUTABLE_WRITE_INTERVAL_MS : JOLPICA_LAST_GOOD_WRITE_INTERVAL_MS;
-      if (previous !== undefined && entry.storedAt - previous < interval) return;
+      if (!writeOptions.force && previous !== undefined && entry.storedAt - previous < interval) return;
       const text = JSON.stringify({ key, storedAt: entry.storedAt, value: entry.value });
-      if (new TextEncoder().encode(text).byteLength > JOLPICA_LAST_GOOD_MAX_BYTES) return;
+      if (new TextEncoder().encode(text).byteLength > JOLPICA_LAST_GOOD_MAX_BYTES) {
+        if (writeOptions.force) throw new Error('Last-good copy exceeds the size limit.');
+        return;
+      }
       lastWrite.set(key, entry.storedAt);
       if (lastWrite.size > 2048) lastWrite.delete(lastWrite.keys().next().value!);
       try { await call(['SET', `${prefix}${digest(key)}`, text, 'EX', String(JOLPICA_LAST_GOOD_TTL_S)]); }
-      catch { lastWrite.delete(key); }
+      catch (error) {
+        lastWrite.delete(key);
+        // A forced write (relayed cron copy) reports whether it landed; page writes stay best effort.
+        if (writeOptions.force) throw error;
+      }
     },
   };
 }

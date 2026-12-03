@@ -47,7 +47,8 @@ export async function GET(req: Request) {
   ] as const) {
     if (!process.env[key])
       return finish(
-        { ok: false, error: `${key} missing; newsletter not sent.` },
+        // Deliberate until the owner sets up sending: a configuration gap, not an outage.
+        { ok: false, reason: "not-configured", retryable: false, missing: [key], error: `${key} missing; newsletter not sent.` },
         503,
       );
   }

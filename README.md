@@ -11,10 +11,10 @@ Apex is not affiliated with Formula 1, the FIA, Formula One Management or any te
 | Web app | Next.js 16 (App Router, Turbopack), React 19, strict TypeScript |
 | Styling and motion | Tailwind CSS v4, Motion (framer-motion), GSAP + Lenis on one clock, React Three Fiber (lazy, with static fallbacks) |
 | Data | Jolpica (Ergast-compatible results archive), OpenF1 (final session timing), Wikipedia, Wikidata and Wikimedia Commons, publisher news APIs and feeds, YouTube Data API, Open-Meteo |
-| Storage | PostgreSQL via Drizzle ORM (predictions, articles, newsletter ledger), Upstash Redis (shared rate limits and provider quotas) |
+| Storage | PostgreSQL via Drizzle ORM (predictions, articles, newsletter ledger), Upstash Redis (optional: shared rate limits, provider budgets and fallback copies) |
 | Email | Resend (newsletter) |
 | Monorepo | pnpm 10 workspaces + Turborepo, Node 22+ |
-| Hosting | Vercel (web app and daily crons), GitHub Actions (schedules, CI, database backups) |
+| Hosting | Cloudflare Workers through OpenNext (web app and its Cron Triggers), GitHub Actions (refresh schedules, CI, database backups). Live at https://apex.snappycrew.com |
 
 | Path | Purpose |
 |---|---|
@@ -73,13 +73,16 @@ The quality gate drives a real Chromium browser over every route group at phone,
 
 ## Deploy
 
-1. Create a Vercel project with root directory `apps/web` (framework: Next.js). The install and build commands come from the workspace.
-2. Add the environment variables from `apps/web/.env.example` in the Vercel project settings. `NEXT_PUBLIC_SITE_URL` (the public HTTPS origin) is required in production; the build stops without it.
-3. Daily crons are declared in `apps/web/vercel.json` and authenticate with `CRON_SECRET`.
-4. In GitHub, set the repository variable `APEX_SITE_URL` (same origin) and the secret `CRON_SECRET` for the refresh workflows in `.github/workflows`. Database backups (`db-backup.yml`) also need `SUPABASE_BACKUP_DB_URL`, `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`.
-5. For a database, apply the migrations and roles in `packages/db/migrations` before enabling predictions or the article editor. Builds never run migrations.
+The site runs as one Cloudflare Worker built with OpenNext. Its configuration is [`apps/web/wrangler.jsonc`](apps/web/wrangler.jsonc) and its entry is [`apps/web/cf-worker.ts`](apps/web/cf-worker.ts); the Cloudflare notes are in [CLOUDFLARE.md](CLOUDFLARE.md).
 
-More detail, including release checks and recovery, is in [DEPLOY.md](DEPLOY.md) and the [release runbook](docs/operations/RELEASE-RUNBOOK.md).
+1. Set the public HTTPS origin in two places: `NEXT_PUBLIC_SITE_URL` in `vars` of `apps/web/wrangler.jsonc`, and the same value when you build. It is the only source of canonical links, the sitemap, robots and Open Graph URLs.
+2. Add each secret on its own from `apps/web`: `npx wrangler secret put <NAME>` (names in `apps/web/.env.example`; `CRON_SECRET` is required). Never bulk-import a whole key file: every service whose keys are present switches on, the newsletter included.
+3. Build and deploy from `apps/web`: `NEXT_PUBLIC_SITE_URL=https://<origin> APEX_HOST=cloudflare pnpm cf:deploy`. Roll back with `npx wrangler versions list` and `npx wrangler rollback <version-id>`.
+4. Hosting crons are Cron Triggers in `wrangler.jsonc`; `cf-worker.ts` maps each schedule to its `/api/cron/*` route and calls it with `Authorization: Bearer $CRON_SECRET`. Cloudflare numbers weekdays 1 = Sunday to 7 = Saturday, so write weekday names (`FRI`), not numbers.
+5. In GitHub, set the repository variable `APEX_SITE_URL` (same origin) and the secret `CRON_SECRET` (same value as the Worker's) for the refresh workflows in `.github/workflows`. Database backups (`db-backup.yml`) also need `SUPABASE_BACKUP_DB_URL`, `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`.
+6. For a database, apply the migrations and roles in `packages/db/migrations` before enabling predictions or the article editor. Builds never run migrations.
+
+More detail, including platform limits, release checks and recovery, is in [DEPLOY.md](DEPLOY.md) and the [release runbook](docs/operations/RELEASE-RUNBOOK.md).
 
 ## Content and credits
 

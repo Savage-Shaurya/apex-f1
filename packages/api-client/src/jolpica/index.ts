@@ -4,6 +4,8 @@ export * from "./mappers";
 export * from "./season";
 export * from "./team-stints";
 export type { JolpicaStaleFallback } from "./request-control";
+// Scheduled jobs: Jolpica documents relayed by the job runner (relay.ts).
+export { JolpicaRelay, JolpicaRelayInputError, parseJolpicaRelay, isJolpicaRelayUrl, JOLPICA_RELAY_MAX_DOCUMENTS, type JolpicaRelayDocument } from "./relay";
 // Outage classification for jobs that read Jolpica (cron resilience, 2026-10-31).
 export { ProviderError, classifyProviderFailure, isProviderUnavailable, type ProviderFailureClass } from "../transport";
 import { jolpicaRequestControl } from "./request-control";

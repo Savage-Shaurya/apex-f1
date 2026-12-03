@@ -6,7 +6,10 @@ import { jolpicaSeasonKeyMatches } from "./index";
 
 test("PERF2-2: the lane paces starts 260 ms apart but lets transports overlap", async () => {
   let now = 0;
-  const control = new JolpicaRequestControl({ now: () => now, sleep: async (ms) => { now += ms; } });
+  // Virtual time: each read sleeps on its own timer (never on another read); the loop below
+  // fires the earliest timer once everything else has settled.
+  const timers: Array<{ at: number; wake: () => void }> = [];
+  const control = new JolpicaRequestControl({ now: () => now, sleep: (ms) => new Promise<void>((wake) => { timers.push({ at: now + ms, wake }); }) });
   const releases: Array<() => void> = [];
   let running = 0;
   let peak = 0;
@@ -20,7 +23,12 @@ test("PERF2-2: the lane paces starts 260 ms apart but lets transports overlap", 
     return now;
   };
   const reads = ["a", "b", "c"].map((key) => control.readThrough(key, 60, { timeoutMs: 5000 }, operation()));
-  for (let i = 0; i < 50 && releases.length < 3; i++) await new Promise((resolve) => setImmediate(resolve));
+  for (let i = 0; i < 50 && releases.length < 3; i++) {
+    await new Promise((resolve) => setImmediate(resolve));
+    timers.sort((a, b) => a.at - b.at);
+    const next = timers.shift();
+    if (next) { now = Math.max(now, next.at); next.wake(); }
+  }
   assert.equal(releases.length, 3, "all three transports started before any finished");
   assert.equal(peak, 3);
   assert.deepEqual(starts, [0, 260, 520]);

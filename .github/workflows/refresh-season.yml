@@ -1,7 +1,10 @@
 name: Season data catch-up
 
-# The daily hosting cron (03:00 UTC, apps/web/vercel.json) syncs the active
-# season within a 45 s function budget. When a run defers rounds (a fresh
+# The daily hosting cron (03:00 UTC Cloudflare Cron Trigger, apps/web/wrangler.jsonc) syncs the
+# active season within its time and subrequest budget (Workers Free plan: 50 per invocation).
+# Without a database (DATABASE_URL unset) the route refreshes the shared validated season copies
+# instead and says nothing is persisted. When Jolpica refuses the site (it answers every Cloudflare
+# Worker 429: one shared client address), the runner relays the documents the route lists. When a run defers rounds (a fresh
 # database, a long correction backlog), these runs continue it: each job calls
 # the route again while its report says continuation:true (at most 8 bounded
 # requests), so a whole season fills in one job instead of over several days.
@@ -19,7 +22,9 @@ name: Season data catch-up
 
 on:
   schedule:
-    - cron: "35 3-5 * * *" # 03:35, 04:35 and 05:35 UTC, after the 03:00 hosting run
+    # Every 4 hours: on Cloudflare (no database) each run refreshes the shared season copies the
+    # pages fall back to while Jolpica refuses the Worker; those copies are used for 6 hours.
+    - cron: "35 */4 * * *"
   workflow_dispatch: {}
 
 concurrency:
@@ -28,6 +33,9 @@ concurrency:
 
 permissions:
   contents: read
+  # Reads this workflow's own history: the newest run whose "Record verified success" step ran
+  # is the job's last full success when the site's own record (Upstash) is unavailable.
+  actions: read
 
 jobs:
   ping:
@@ -37,11 +45,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - name: Continue the season sync and validate its report
+        id: cron
         env:
           APEX_SITE_URL: ${{ vars.APEX_SITE_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          # actions:read only; used solely for api.github.com (scripts/ops/scheduled-job.mjs lastVerifiedSuccess).
+          GITHUB_TOKEN: ${{ github.token }}
         run: node scripts/invoke-cron.mjs jolpica-nightly --until-complete=8
+      # Runs only after a full success; an outage or a degraded (fallback-data) run never records one.
+      - name: Record verified success
+        if: steps.cron.outputs.outcome == 'ok'
+        run: echo "Verified cron success recorded for the outage policy."

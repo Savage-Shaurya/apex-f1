@@ -34,9 +34,9 @@
   },
   "dependencies": {
     "@apex/types": "workspace:*",
-    "fast-xml-parser": "^5.10.1"
+    "fast-xml-parser": "^5.12.1"
   },
   "devDependencies": {
-    "@types/node": "^26.2.0"
+    "@types/node": "^26.6.6"
   }
 }
