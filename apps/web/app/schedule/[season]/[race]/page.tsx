@@ -30,16 +30,18 @@ import { safeJsonLd } from '@/lib/json-ld';
 import { bestRendition } from '@/lib/image-renditions';
 import { loadRaceResults, raceDetailMetadata } from '@/lib/race-detail';
 import { loadRaceCalendarCached } from '@/components/schedule/season-route';
+import { currentSeasonRaceParams } from '@/lib/race-page-params';
 import { withSocial } from '@/lib/page-metadata';
 import { outageConnection } from '@/lib/outage-connection';
 
 // Race-weekend pages rebuild at most a minute after a visit finds them stale; the
 // weekend-watch cron also revalidates them the moment a classification lands.
 export const revalidate = 60;
-// ISR for every path: none is built ahead, each is rendered on its first visit and then
-// served from cache for `revalidate` seconds. Without this export the route renders per request.
+// ISR for every path. The current season's races are built ahead (lib/race-page-params.ts: on
+// Workers a page first rendered at runtime had no good copy while Jolpica refused the Worker);
+// any other race is rendered on its first visit, then served from cache for `revalidate` seconds.
 export async function generateStaticParams() {
-  return [];
+  return currentSeasonRaceParams();
 }
 
 type RouteParams = { season: string; race: string };

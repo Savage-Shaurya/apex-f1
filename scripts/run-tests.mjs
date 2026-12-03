@@ -5,7 +5,8 @@ import path from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const excluded = new Set(['node_modules', '.next', '.turbo', '.git', 'audit']);
+// .open-next and .wrangler are Cloudflare build output: they hold copies of the source, tests included.
+const excluded = new Set(['node_modules', '.next', '.open-next', '.wrangler', '.turbo', '.git', 'audit']);
 async function collect(directory) {
   const files = [];
   for (const entry of await readdir(directory, {withFileTypes: true})) {

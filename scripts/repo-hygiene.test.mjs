@@ -59,7 +59,7 @@ test('the README is written for a fresh public reader: product, stack, setup, sc
 /** Every environment variable the source reads, the workflows pass, or the CI sets up. */
 function variablesReadBySource() {
   const names = new Set();
-  const skipDir = new Set(['node_modules', '.next', '.turbo', 'tests', 'fixtures', '.git', 'dist']);
+  const skipDir = new Set(['node_modules', '.next', '.open-next', '.wrangler', '.turbo', 'tests', 'fixtures', '.git', 'dist']);
   const walk = (directory) => {
     for (const name of readdirSync(directory)) {
       if (skipDir.has(name) || name.startsWith('.next-')) continue;
