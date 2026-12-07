@@ -20,7 +20,7 @@
     "qa:gate:quick": "pnpm --filter @apex/web qa:gate:quick"
   },
   "devDependencies": {
-    "prettier": "^3.10.1",
+    "prettier": "^3.10.2",
     "prettier-plugin-tailwindcss": "^0.8.1",
     "turbo": "^2.11.13",
     "typescript": "^6.0.3"
