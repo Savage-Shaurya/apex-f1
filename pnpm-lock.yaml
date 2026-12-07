@@ -159,7 +159,7 @@ importers:
         version: link:../../packages/types
       drizzle-orm:
         specifier: ^0.45.4
-        version: 0.45.4(gel@2.2.0)(postgres@3.4.9)
+        version: 0.45.4(gel@2.2.0)(postgres@4.2.0)
     devDependencies:
       '@types/node':
         specifier: ^26.6.6
@@ -188,10 +188,10 @@ importers:
         version: link:../types
       drizzle-orm:
         specifier: ^0.45.4
-        version: 0.45.4(gel@2.2.0)(postgres@3.4.9)
+        version: 0.45.4(gel@2.2.0)(postgres@4.2.0)
       postgres:
-        specifier: ^3.4.5
-        version: 3.4.9
+        specifier: ^4.2.0
+        version: 4.2.0
     devDependencies:
       '@types/node':
         specifier: ^26.6.6
@@ -3423,9 +3423,9 @@ packages:
     resolution: {integrity: sha512-RVHEU9/Pp1Fnjr/MpAJsZoADukCKhfIi15OunEYiGktIkYLkPVvC1sioWolGDS7XByMTx9m/IGbro0Js13zhnQ==}
     engines: {node: ^10 || ^12 || >=14}
 
-  postgres@3.4.9:
-    resolution: {integrity: sha512-GD3qdB0x1z9xgFI6cdRD6xu2Sp2WCOEoe3mtnyB5Ee0XrrL5Pe+e4CCnJrRMnL1zYtRDZmQQVbvOttLnKDLnaw==}
-    engines: {node: '>=12'}
+  postgres@4.2.0:
+    resolution: {integrity: sha512-9/HKJPaDuY7bhg97y8aYcTaF9hNAXGu85Fo/TNGnPkVoTGZWLsJNcLmhjv291K4mxC4glRdsfsbV42986JbntQ==}
+    engines: {node: '>=18'}
 
   potpack@1.0.2:
     resolution: {integrity: sha512-choctRBIV9EMT9WGAZHn3V7t0Z2pMQyl0EZE6pFc/6ml3ssw7Dlf/oAOvFwjm1HVsqfQN8GfeFyJ+d8tRzqueQ==}
@@ -6333,10 +6333,10 @@ snapshots:
       esbuild: 0.25.12
       tsx: 4.23.15
 
-  drizzle-orm@0.45.4(gel@2.2.0)(postgres@3.4.9):
+  drizzle-orm@0.45.4(gel@2.2.0)(postgres@4.2.0):
     optionalDependencies:
       gel: 2.2.0
-      postgres: 3.4.9
+      postgres: 4.2.0
 
   dunder-proto@1.0.1:
     dependencies:
@@ -7572,7 +7572,7 @@ snapshots:
       picocolors: 1.1.1
       source-map-js: 1.2.2
 
-  postgres@3.4.9: {}
+  postgres@4.2.0: {}
 
   potpack@1.0.2: {}
 
